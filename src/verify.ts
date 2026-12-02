@@ -1,6 +1,6 @@
 import { createVerify } from 'crypto';
 import { LicencePayload, LicenceStatus, VerifyLicenceOptions } from './types';
-import { evalInstanceId } from './evaluation';
+import { evalInstanceId, noteEvaluationSite } from './evaluation';
 
 /**
  * Verify a HULO licence JWT. The JWT uses the `RS256` algorithm:
@@ -13,6 +13,8 @@ import { evalInstanceId } from './evaluation';
  */
 export function verifyLicence(opts: VerifyLicenceOptions): LicenceStatus {
     const { licenceKey, pluginId, host, publicKey, revokedIds } = opts;
+    // The evaluation reports the same site the plugin checks its licence for.
+    noteEvaluationSite(pluginId, host);
 
     if (!licenceKey || !licenceKey.trim()) {
         return missing();

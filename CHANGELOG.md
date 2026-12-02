@@ -4,6 +4,28 @@ All notable changes to `@huloglobal/vendure-licence-sdk` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and
 this project adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.8] — 2026-12-02
+
+### Changed
+- **One evaluation per site — trials can no longer be reset.** `EvaluationClient` now reports the
+  shop host it serves (`site` option, defaulting to the host the plugin verified its licence for via
+  `verifyLicence`), and the licence server anchors the evaluation on that site — or, for localhost,
+  private, IP-literal and tunnel hosts, on the install's public address network. A new container
+  hostname, a new database or a reinstall joins the ORIGINAL evaluation; expired stays expired.
+- **Signed evaluation state.** Premium is granted only from a `hulo-eval.v1` token signed with the
+  HULO licence key and bound to a fresh per-request nonce. Unsigned answers (for example from a fake
+  `HULO_LICENCE_EVAL_URL`) and replayed old answers are ignored. A token can never pass as a licence.
+- **Server time, monotonic clock.** Days left are counted from the server's issue time on a monotonic
+  clock, so changing the system clock changes nothing. During a licence-server outage the last
+  verified state is kept and still runs out at its end (before, an `eval` answer stayed active in
+  memory for as long as the process ran). Still fail-closed: no premium before the first verified
+  answer.
+
+### Added
+- `EvaluationClientOptions.site` and `.publicKey`; `EvaluationState.reason` / `.message` (e.g.
+  `site-limit` when an address has started too many evaluations); `EvaluationClient.getSite()`;
+  `verifyEvalToken()` and `HULO_EVAL_PUBLIC_KEY` exports.
+
 ## [0.15.7] — 2026-11-16
 
 ### Changed

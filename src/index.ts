@@ -41,7 +41,7 @@ export {
     WeeklyDigestOptions, WeeklyDigestSettings,
 } from './engagement';
 export { isLicensed, tierOf, Tier, EffectiveTier, effectiveTierOf, hasPremiumAccess, premiumFeatureError } from './tier-gate';
-export { EvaluationClient, EvaluationClientOptions, EvaluationState, EvalStatsProvider, evalInstanceId } from './evaluation';
+export { EvaluationClient, EvaluationClientOptions, EvaluationState, EvalStatsProvider, evalInstanceId, verifyEvalToken, HULO_EVAL_PUBLIC_KEY } from './evaluation';
 export { LicenceStore, SqlQueryFn } from './licence-store';
 export { PurchaseClaimClient, PurchaseClaimOptions, PurchaseClaimStatus, PurchasePlan } from './purchase-claim';
 export { describeLicence, LicenceSummary } from './licence-info';
