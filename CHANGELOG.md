@@ -4,6 +4,18 @@ All notable changes to `@huloglobal/vendure-licence-sdk` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and
 this project adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] — 2026-12-04
+
+### Added
+- `hostedRequest`, `hostedCredentials`, `registerLicenceKeyProvider`, `registerEvalTokenProvider`: authenticated calls to the HULO licence server's hosted services with the install's licence key (from its `Heartbeat`) or its current signed evaluation token (from its `EvaluationClient`); short timeouts, never throws, and callers keep their last good data on any failure. No extra wiring in the plugins.
+- `sourceInfo(packageName, version)`: the GitHub source of the exact version (AGPL section 13), and `HULO_SUPPORT`.
+- `EvaluationClient.getToken()`.
+
+### Changed
+- `UpdateChecker` asks `POST /licence/updates/check` instead of the npm registry. Without a licence key or active evaluation (or when the server refuses it) the status has `licenceRequired: true` and no version; otherwise it carries `latest`, `security` and `advisories`, `changelogUrl`, `support` and `source`. Network failures keep the last good answer.
+- `performSelfUpdate` (the admin's one-click updater) needs a licence key or an active evaluation and otherwise names the npm command.
+- Licence notices: `LICENSE` preamble rewritten (the AGPL-3.0 applies to the npm build too; no separate commercial licence), SPDX and copyright headers, README "Licence and source code" section.
+
 ## [0.15.8] — 2026-12-02
 
 ### Changed

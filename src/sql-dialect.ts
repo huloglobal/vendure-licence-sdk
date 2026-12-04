@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * SQL dialect adapter — lets every HULO plugin run its (historically
  * MySQL-flavoured) raw SQL unchanged on PostgreSQL.

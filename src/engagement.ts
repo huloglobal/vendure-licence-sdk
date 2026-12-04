@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Merchant engagement kit — the pieces every HULO plugin uses to keep
  * the store admin who installed it coming back:

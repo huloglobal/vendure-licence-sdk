@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { describe, it, expect, vi } from 'vitest';
 import { PluginPrefs, composeDigest, emailLayout, formatStat, licenceLifecycleNotice, WeeklyDigest } from '../src/engagement';
 import { Heartbeat } from '../src/heartbeat';

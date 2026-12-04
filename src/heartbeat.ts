@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { createHash } from 'crypto';
 import { Logger } from '@vendure/core';
+import { registerLicenceKeyProvider } from './hosted';
 
 const loggerCtx = 'LicenceSdk:Heartbeat';
 
@@ -74,6 +77,8 @@ export class Heartbeat {
 
     constructor(opts: HeartbeatOptions) {
         this.opts = opts;
+        // The hosted services (update notices, feeds) use the same live key.
+        registerLicenceKeyProvider(opts.packageName, () => (this.opts.licenceKeyProvider ? this.opts.licenceKeyProvider() : undefined) || this.opts.licenceKey);
     }
 
     start(): void {

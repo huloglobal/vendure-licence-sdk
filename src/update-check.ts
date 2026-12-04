@@ -1,6 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { Logger } from '@vendure/core';
+import { hostedCredentials, hostedRequest, HULO_SUPPORT, sourceInfo, SourceInfo } from './hosted';
 
 const loggerCtx = 'LicenceSdk:UpdateCheck';
+
+export interface UpdateAdvisory {
+    id: string;
+    severity: 'low' | 'medium' | 'high' | 'critical';
+    fixedIn: string;
+    summary: string;
+    publishedAt: string;
+    url?: string;
+}
 
 export interface UpdateStatus {
     packageName: string;
@@ -12,37 +24,59 @@ export interface UpdateStatus {
     isMajor: boolean;
     lastCheckedAt: Date | null;
     lastError: string | null;
+    /** True when there is no licence key or active evaluation (or the server
+     *  refused it): update and security notices are a HULO service that
+     *  comes with a licence. The code stays AGPL-3.0 either way. */
+    licenceRequired: boolean;
+    /** The latest release fixes a security issue that affects this version. */
+    security: boolean;
+    advisories: UpdateAdvisory[];
+    changelogUrl: string | null;
+    support: typeof HULO_SUPPORT;
+    /** Where to get this version's source (AGPL section 13). */
+    source: SourceInfo;
 }
 
 /**
- * Polls the public npm registry for the latest version of a plugin's
- * package and exposes a small status object. Each plugin instantiates
- * one UpdateChecker at boot and surfaces its status via its `/status`
- * endpoint — the admin UI then shows an "update available" banner.
+ * Update and security notices for the admin's "update available" banner.
  *
- * Failures (network, 404) keep the previous cached `latest` value in
- * memory so a brief npm outage doesn't make the dashboard misreport.
- * The cache is wiped only when a fresh value arrives.
+ * Since 0.16.0 they come from the HULO licence server
+ * (POST /licence/updates/check) and only for installs with a valid licence
+ * key or an active evaluation: the key or evaluation token is found through
+ * the plugin's Heartbeat / EvaluationClient (see hosted.ts). Without one the
+ * status says `licenceRequired` and shows no version or advisory. The
+ * packages themselves stay on the public npm registry and their source on
+ * GitHub (AGPL-3.0).
+ *
+ * Failures (network, 5xx, rate limit) keep the last good answer, so an
+ * outage never makes the dashboard misreport; a refused key clears it.
  */
 export class UpdateChecker {
     private latest: string | null = null;
     private timer: NodeJS.Timeout | null = null;
     private lastCheckedAt: Date | null = null;
     private lastError: string | null = null;
+    private licenceRequired = false;
+    private advisories: UpdateAdvisory[] = [];
+    private changelogUrl: string | null = null;
+    private lastAttempt = 0;
+    private inFlight: Promise<UpdateStatus> | null = null;
 
     constructor(
         private readonly packageName: string,
         private readonly currentVersion: string,
         private readonly pollMs: number = 24 * 60 * 60 * 1000, // 24h
-        private readonly registryUrl: string = 'https://registry.npmjs.org',
+        /** @deprecated kept for compatibility; notices come from the HULO licence server. */
+        _registryUrl?: string,
     ) {}
 
     /** Start the background poll. Idempotent. */
     start(): void {
         if (this.timer) return;
-        // First check runs 30s after boot so we don't slow down startup.
-        setTimeout(() => this.refresh().catch(() => undefined), 30_000);
-        this.timer = setInterval(() => this.refresh().catch(() => undefined), this.pollMs);
+        // First check 45 s after boot: after the evaluation client's first answer (15 s).
+        const boot = setTimeout(() => this.refresh().catch(() => undefined), 45_000);
+        if (typeof boot.unref === 'function') boot.unref();
+        this.timer = setInterval(() => this.refresh().catch(() => undefined), Math.max(60 * 60 * 1000, this.pollMs));
         if (typeof this.timer.unref === 'function') this.timer.unref();
     }
 
@@ -55,40 +89,44 @@ export class UpdateChecker {
 
     /** Force a fresh check. Returns the new status. */
     async refresh(): Promise<UpdateStatus> {
-        const controller = new AbortController();
-        const t = setTimeout(() => controller.abort(), 8_000);
-        try {
-            // The `latest` endpoint is small (a few hundred bytes) and
-            // cache-friendly — the registry returns a fresh dist-tags
-            // entry without the full package metadata payload.
-            const res = await fetch(
-                `${this.registryUrl}/${encodeURIComponent(this.packageName)}/latest`,
-                { signal: controller.signal, headers: { accept: 'application/json' } },
-            );
-            if (!res.ok) {
-                this.lastError = `npm registry ${res.status}`;
-                Logger.warn(`Update check for ${this.packageName} failed: ${this.lastError}`, loggerCtx);
-                return this.getStatus();
-            }
-            const body = await res.json() as { version?: string };
-            const next = String(body?.version || '').trim();
-            if (!next) {
-                this.lastError = 'no version in response';
-                return this.getStatus();
-            }
-            this.latest = next;
+        if (this.inFlight) return this.inFlight;
+        this.inFlight = this.doRefresh().finally(() => { this.inFlight = null; });
+        return this.inFlight;
+    }
+
+    private async doRefresh(): Promise<UpdateStatus> {
+        this.lastAttempt = Date.now();
+        const r = await hostedRequest<any>(this.packageName, '/updates/check', {
+            json: { version: this.currentVersion },
+            timeoutMs: 8_000,
+        });
+        if (r.state === 'ok' && r.body) {
+            const b = r.body;
+            this.latest = typeof b.latest === 'string' && /^\d+\.\d+\.\d+/.test(b.latest) ? b.latest : null;
+            this.advisories = Array.isArray(b.advisories) ? b.advisories.slice(0, 20).map(cleanAdvisory).filter(Boolean) as UpdateAdvisory[] : [];
+            this.changelogUrl = typeof b.changelogUrl === 'string' && /^https:\/\//.test(b.changelogUrl) ? b.changelogUrl : null;
+            this.licenceRequired = false;
             this.lastCheckedAt = new Date();
             this.lastError = null;
-        } catch (e: any) {
-            this.lastError = e?.message || 'fetch failed';
-            Logger.warn(`Update check for ${this.packageName} failed: ${this.lastError}`, loggerCtx);
-        } finally {
-            clearTimeout(t);
+        } else if (r.state === 'licence-required') {
+            this.latest = null;
+            this.advisories = [];
+            this.licenceRequired = true;
+            this.lastCheckedAt = new Date();
+            this.lastError = null;
+        } else {
+            this.lastError = `update check unavailable (${r.reason || r.status})`;
+            Logger.verbose(`Update check for ${this.packageName}: ${this.lastError}`, loggerCtx);
         }
         return this.getStatus();
     }
 
     getStatus(): UpdateStatus {
+        // A licence activated (or an evaluation started) since the last
+        // check: ask again soon rather than waiting a day.
+        if (this.licenceRequired && Date.now() - this.lastAttempt > 60_000 && hostedCredentials(this.packageName)) {
+            this.refresh().catch(() => undefined);
+        }
         const updateAvailable = !!this.latest && compareVersions(this.latest, this.currentVersion) > 0;
         const isMajor = updateAvailable
             ? isMajorBump(this.currentVersion, this.latest!)
@@ -101,8 +139,24 @@ export class UpdateChecker {
             isMajor,
             lastCheckedAt: this.lastCheckedAt,
             lastError: this.lastError,
+            licenceRequired: this.licenceRequired,
+            security: this.advisories.length > 0,
+            advisories: this.advisories,
+            changelogUrl: this.changelogUrl,
+            support: HULO_SUPPORT,
+            source: sourceInfo(this.packageName, this.currentVersion),
         };
     }
+}
+
+function cleanAdvisory(a: any): UpdateAdvisory | null {
+    if (!a || typeof a.id !== 'string' || typeof a.fixedIn !== 'string') return null;
+    const sev = ['low', 'medium', 'high', 'critical'].includes(a.severity) ? a.severity : 'medium';
+    return {
+        id: a.id.slice(0, 64), severity: sev, fixedIn: a.fixedIn.slice(0, 32),
+        summary: String(a.summary || '').slice(0, 500), publishedAt: String(a.publishedAt || '').slice(0, 32),
+        ...(typeof a.url === 'string' && /^https:\/\//.test(a.url) ? { url: a.url.slice(0, 300) } : {}),
+    };
 }
 
 /**

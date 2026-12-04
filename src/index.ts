@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * @huloglobal/vendure-licence-sdk
  *
@@ -22,7 +24,12 @@
 export { verifyLicence } from './verify';
 export { LicenceStatus, LicencePayload, VerifyLicenceOptions } from './types';
 export { RevocationChecker } from './revocation';
-export { UpdateChecker, UpdateStatus } from './update-check';
+export { UpdateChecker, UpdateStatus, UpdateAdvisory } from './update-check';
+export {
+    hostedBaseUrl, hostedCredentials, hostedRequest, registerLicenceKeyProvider, registerEvalTokenProvider,
+    authorizationHeader, sourceInfo, HULO_SUPPORT,
+} from './hosted';
+export type { HostedCredentials, HostedResult, SourceInfo } from './hosted';
 export {
     verifyHmacSha256,
     signValue,

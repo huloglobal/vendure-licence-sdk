@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Server-anchored evaluation ("full-featured trial") for unlicensed
  * installs.
@@ -30,6 +32,7 @@
 import { createHash, createVerify, randomBytes } from 'crypto';
 import { hostname, platform } from 'os';
 import { Logger } from '@vendure/core';
+import { registerEvalTokenProvider } from './hosted';
 
 const loggerCtx = 'HuloLicence';
 
@@ -134,6 +137,8 @@ export class EvaluationClient {
     private readonly opts: EvaluationClientOptions;
     // Fail-closed: premium is only ever granted by a verified server token.
     private token: TokenPayload | null = null;
+    /** The verified token as received (presented to the hosted services while active). */
+    private rawToken: string | null = null;
     /** performance.now() when the token arrived (monotonic; ignores clock changes). */
     private tokenMono = 0;
     private message: string | undefined;
@@ -144,6 +149,12 @@ export class EvaluationClient {
 
     constructor(opts: EvaluationClientOptions) {
         this.opts = opts;
+        registerEvalTokenProvider(opts.packageName, () => this.getToken());
+    }
+
+    /** The signed evaluation token while the evaluation is active, else null. */
+    getToken(): string | null {
+        return this.rawToken && this.getState().active ? this.rawToken : null;
     }
 
     getState(): EvaluationState {
@@ -230,6 +241,7 @@ export class EvaluationClient {
                 // Only a token for this plugin, this machine and THIS request counts.
                 if (p && p.plugin === this.opts.packageName && p.instanceId === evalInstanceId() && p.nonce === nonce) {
                     this.token = p;
+                    this.rawToken = String(j.token);
                     this.tokenMono = performance.now();
                     this.message = typeof j.message === 'string' ? j.message.slice(0, 500) : undefined;
                     this.logProgress();

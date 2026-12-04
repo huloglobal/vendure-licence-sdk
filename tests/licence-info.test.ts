@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { describeLicence } from '../src/licence-info';
 import { PurchaseClaimClient } from '../src/purchase-claim';

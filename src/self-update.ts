@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * In-app self-update — lets a store admin update a HULO plugin from the
  * Vendure admin UI without touching a terminal. Explicitly requested and
@@ -35,6 +37,7 @@ import { spawn } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { Logger } from '@vendure/core';
+import { hostedCredentials } from './hosted';
 
 const loggerCtx = 'HuloSelfUpdate';
 
@@ -118,6 +121,17 @@ export async function performSelfUpdate(opts: {
 }): Promise<SelfUpdateResult> {
     if (!opts.packageName.startsWith('@huloglobal/')) {
         return { ok: false, message: 'Self-update only handles HULO plugins', restartScheduled: false };
+    }
+    // The one-click updater is a HULO service that comes with a licence key
+    // or an active evaluation. Installing any version with your own package
+    // manager is unaffected (the packages and their source are public).
+    if (!hostedCredentials(opts.packageName)) {
+        return {
+            ok: false,
+            message: 'The one-click updater comes with a licence key or an active evaluation. '
+                + `You can still update with your package manager, for example: npm install ${opts.packageName}@${String(opts.targetVersion || 'latest').trim()}`,
+            restartScheduled: false,
+        };
     }
     const env = selfUpdateEnv();
     if (!env.allowed || !env.packageManager) {
