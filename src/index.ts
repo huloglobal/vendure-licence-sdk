@@ -64,8 +64,8 @@ export {
     warnIfIncompatibleVendure,
     isVendureVersionCompatible,
 } from './vendure-compat';
-export { translateSql, createDbAdapter, adapterFor, dialectOf } from './sql-dialect';
-export type { SqlDialect, DbAdapter, TranslateOptions } from './sql-dialect';
+export { translateSql, createDbAdapter, adapterFor, dialectOf, isMariaDbOnlyDdl, planMysqlDdl } from './sql-dialect';
+export type { SqlDialect, DbAdapter, DbFlavour, TranslateOptions, MysqlDdlPlan, MysqlDdlGuard } from './sql-dialect';
 export {
     isAdminApiSession,
     vendureSessionsHaveApiType,

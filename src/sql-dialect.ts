@@ -8,8 +8,14 @@
  * through `TransactionalConnection.rawConnection.query()`. Rather than
  * fork 200+ call sites per dialect, `createDbAdapter()` wraps the
  * connection and `translateSql()` rewrites each statement on the fly for
- * Postgres. On MySQL/MariaDB everything passes through byte-identical,
- * so existing installs see zero behavioural change.
+ * Postgres. On MariaDB everything passes through byte-identical, so
+ * existing installs see zero behavioural change.
+ *
+ * MySQL 8 shares the 'mysql' dialect but rejects MariaDB's `IF [NOT] EXISTS`
+ * forms of ALTER TABLE, CREATE INDEX and DROP INDEX. The adapter asks the
+ * server once (`SELECT VERSION()`, only when such a statement comes along)
+ * and on MySQL runs each guarded clause as an information_schema check
+ * followed by the plain statement (`planMysqlDdl`).
  *
  * The translator intentionally supports only the constructs the plugins
  * use — it is not a general SQL transpiler. Every construct it handles
@@ -250,9 +256,253 @@ export function translateSql(sql: string, dialect: SqlDialect, opts?: TranslateO
     return out;
 }
 
+/**
+ * Server behind a connection. TypeORM's `type: 'mysql'` is often pointed at
+ * MariaDB (and `'mariadb'` at MySQL), so the MySQL family is told apart by
+ * asking the server (`SELECT VERSION()` contains "MariaDB").
+ */
+export type DbFlavour = 'mariadb' | 'mysql' | 'postgres' | 'other';
+
+/**
+ * DDL that MariaDB accepts and MySQL 8 rejects with a syntax error:
+ * `ADD [COLUMN] IF NOT EXISTS`, `ADD [UNIQUE] INDEX|KEY IF NOT EXISTS`,
+ * `CREATE [UNIQUE] INDEX IF NOT EXISTS`, `DROP [COLUMN|INDEX|KEY|FOREIGN KEY|CONSTRAINT] IF EXISTS`,
+ * `DROP INDEX IF EXISTS … ON t`, `MODIFY|CHANGE [COLUMN] IF EXISTS`.
+ * (`CREATE TABLE IF NOT EXISTS` and `DROP TABLE IF EXISTS` work everywhere.)
+ */
+const MARIADB_ONLY_DDL =
+    /\b(?:ADD|DROP|MODIFY|CHANGE)\s+(?:COLUMN\s+|(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?(?:INDEX|KEY)\s+|UNIQUE\s+|FOREIGN\s+KEY\s+|CONSTRAINT\s+)?IF\s+(?:NOT\s+)?EXISTS\b|\bCREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b/i;
+
+/** True when `sql` uses DDL that only MariaDB (and Postgres) accept, i.e. MySQL needs it rewritten. */
+export function isMariaDbOnlyDdl(sql: string): boolean {
+    return MARIADB_ONLY_DDL.test(stripLiterals(sql));
+}
+
+/** Blank out string literals and comments so keyword tests don't fire on data. */
+function stripLiterals(sql: string): string {
+    return sql
+        .replace(/'(?:[^'\\]|\\.|'')*'/g, "''")
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/(--|#)[^\n]*/g, ' ');
+}
+
+/** A MySQL-safe stand-in for one `IF [NOT] EXISTS` clause: run `clause` only if the object is absent/present. */
+export interface MysqlDdlGuard {
+    object: 'column' | 'index' | 'foreignKey' | 'constraint';
+    /** Name of the column, index or constraint the clause adds or removes. */
+    name: string;
+    /** `absent`: run when the object does not exist (ADD); `present`: run when it does (DROP, MODIFY, CHANGE). */
+    runWhen: 'absent' | 'present';
+}
+
+export interface MysqlDdlPlan {
+    /** Table the statement works on (schema `undefined` = the connection's database). */
+    table: { schema?: string; name: string };
+    /** The statement's clauses; guarded ones carry their MySQL-safe text without `IF [NOT] EXISTS`. */
+    clauses: Array<{ text: string; guard?: MysqlDdlGuard }>;
+    /** Builds the plain statement from the clauses that still need to run. */
+    build(clauses: string[]): string;
+}
+
+const IDENT = '(?:`[^`]+`|"[^"]+"|[A-Za-z0-9_$]+)';
+const QUALIFIED = `${IDENT}(?:\\s*\\.\\s*${IDENT})?`;
+
+function unquoteIdent(id: string): string {
+    const t = id.trim();
+    return /^[`"].*[`"]$/.test(t) ? t.slice(1, -1) : t;
+}
+
+function parseTable(ref: string): { schema?: string; name: string } {
+    const parts = ref.split(/\s*\.\s*(?=(?:`|"|[A-Za-z0-9_$]))/);
+    return parts.length === 2 ? { schema: unquoteIdent(parts[0]), name: unquoteIdent(parts[1]) } : { name: unquoteIdent(ref) };
+}
+
+/** Split an ALTER TABLE clause list on top-level commas (not inside parentheses, quotes or backticks). */
+function splitClauses(list: string): string[] {
+    const out: string[] = [];
+    let depth = 0;
+    let quote: string | null = null;
+    let start = 0;
+    for (let i = 0; i < list.length; i++) {
+        const ch = list[i];
+        if (quote) {
+            if (ch === '\\' && quote !== '`') { i++; continue; }
+            if (ch === quote) {
+                if (list[i + 1] === quote) { i++; continue; }
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+        else if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+        else if (ch === ',' && depth === 0) {
+            out.push(list.slice(start, i).trim());
+            start = i + 1;
+        }
+    }
+    out.push(list.slice(start).trim());
+    return out.filter(Boolean);
+}
+
+/** One ALTER TABLE clause → its guard and plain text, or no guard when it has no `IF [NOT] EXISTS`. */
+function guardClause(clause: string): { text: string; guard?: MysqlDdlGuard } {
+    let m: RegExpMatchArray | null;
+    // ADD [COLUMN] IF NOT EXISTS col <definition>
+    if ((m = clause.match(new RegExp(`^ADD\\s+(?:COLUMN\\s+)?IF\\s+NOT\\s+EXISTS\\s+(${IDENT})([\\s\\S]*)$`, 'i'))) && !/^\s*\(/.test(m[1])) {
+        return { text: `ADD COLUMN ${m[1]}${m[2]}`, guard: { object: 'column', name: unquoteIdent(m[1]), runWhen: 'absent' } };
+    }
+    // ADD [UNIQUE|FULLTEXT|SPATIAL] INDEX|KEY IF NOT EXISTS name (cols)  /  ADD UNIQUE IF NOT EXISTS name (cols)
+    if ((m = clause.match(new RegExp(`^ADD\\s+((?:UNIQUE|FULLTEXT|SPATIAL)\\s+)?((?:INDEX|KEY)\\s+)?IF\\s+NOT\\s+EXISTS\\s+(${IDENT})([\\s\\S]*)$`, 'i'))) && (m[1] || m[2])) {
+        const kind = `${m[1] ? m[1].trim().toUpperCase() + ' ' : ''}${m[2] ? m[2].trim().toUpperCase() : 'INDEX'}`;
+        return { text: `ADD ${kind} ${m[3]}${m[4]}`, guard: { object: 'index', name: unquoteIdent(m[3]), runWhen: 'absent' } };
+    }
+    // ADD CONSTRAINT sym FOREIGN KEY IF NOT EXISTS … / ADD FOREIGN KEY IF NOT EXISTS name (…) REFERENCES …
+    if ((m = clause.match(new RegExp(`^ADD\\s+CONSTRAINT\\s+(${IDENT})\\s+FOREIGN\\s+KEY\\s+IF\\s+NOT\\s+EXISTS\\s+([\\s\\S]*)$`, 'i')))) {
+        return { text: `ADD CONSTRAINT ${m[1]} FOREIGN KEY ${m[2]}`, guard: { object: 'foreignKey', name: unquoteIdent(m[1]), runWhen: 'absent' } };
+    }
+    if ((m = clause.match(new RegExp(`^ADD\\s+FOREIGN\\s+KEY\\s+IF\\s+NOT\\s+EXISTS\\s+(${IDENT})\\s*(\\([\\s\\S]*)$`, 'i')))) {
+        return { text: `ADD CONSTRAINT ${m[1]} FOREIGN KEY ${m[2]}`, guard: { object: 'foreignKey', name: unquoteIdent(m[1]), runWhen: 'absent' } };
+    }
+    // DROP FOREIGN KEY IF EXISTS sym
+    if ((m = clause.match(new RegExp(`^DROP\\s+FOREIGN\\s+KEY\\s+IF\\s+EXISTS\\s+(${IDENT})\\s*$`, 'i')))) {
+        return { text: `DROP FOREIGN KEY ${m[1]}`, guard: { object: 'foreignKey', name: unquoteIdent(m[1]), runWhen: 'present' } };
+    }
+    // DROP CONSTRAINT IF EXISTS sym (MySQL 8.0.19+)
+    if ((m = clause.match(new RegExp(`^DROP\\s+CONSTRAINT\\s+IF\\s+EXISTS\\s+(${IDENT})\\s*$`, 'i')))) {
+        return { text: `DROP CONSTRAINT ${m[1]}`, guard: { object: 'constraint', name: unquoteIdent(m[1]), runWhen: 'present' } };
+    }
+    // DROP INDEX|KEY IF EXISTS name
+    if ((m = clause.match(new RegExp(`^DROP\\s+(?:INDEX|KEY)\\s+IF\\s+EXISTS\\s+(${IDENT})\\s*$`, 'i')))) {
+        return { text: `DROP INDEX ${m[1]}`, guard: { object: 'index', name: unquoteIdent(m[1]), runWhen: 'present' } };
+    }
+    // DROP [COLUMN] IF EXISTS col
+    if ((m = clause.match(new RegExp(`^DROP\\s+(?:COLUMN\\s+)?IF\\s+EXISTS\\s+(${IDENT})\\s*$`, 'i')))) {
+        return { text: `DROP COLUMN ${m[1]}`, guard: { object: 'column', name: unquoteIdent(m[1]), runWhen: 'present' } };
+    }
+    // MODIFY [COLUMN] IF EXISTS col <definition>
+    if ((m = clause.match(new RegExp(`^MODIFY\\s+(?:COLUMN\\s+)?IF\\s+EXISTS\\s+(${IDENT})([\\s\\S]*)$`, 'i')))) {
+        return { text: `MODIFY COLUMN ${m[1]}${m[2]}`, guard: { object: 'column', name: unquoteIdent(m[1]), runWhen: 'present' } };
+    }
+    // CHANGE [COLUMN] IF EXISTS old new <definition>
+    if ((m = clause.match(new RegExp(`^CHANGE\\s+(?:COLUMN\\s+)?IF\\s+EXISTS\\s+(${IDENT})(\\s+[\\s\\S]*)$`, 'i')))) {
+        return { text: `CHANGE COLUMN ${m[1]}${m[2]}`, guard: { object: 'column', name: unquoteIdent(m[1]), runWhen: 'present' } };
+    }
+    return { text: clause };
+}
+
+/**
+ * Plan a MariaDB-only DDL statement for MySQL: every `IF [NOT] EXISTS`
+ * clause becomes an information_schema check plus the plain clause.
+ * Returns `null` for statements that need no rewrite, and throws for
+ * MariaDB-only DDL in a form this planner does not know (so a new
+ * construct fails loudly in tests instead of silently on MySQL hosts).
+ */
+export function planMysqlDdl(sql: string): MysqlDdlPlan | null {
+    if (!isMariaDbOnlyDdl(sql)) return null;
+    const body = sql.trim().replace(/;\s*$/, '');
+    let m: RegExpMatchArray | null;
+    // CREATE [UNIQUE|FULLTEXT|SPATIAL] INDEX IF NOT EXISTS name [USING t] ON tbl (cols) [options]
+    if ((m = body.match(new RegExp(`^CREATE\\s+((?:UNIQUE|FULLTEXT|SPATIAL)\\s+)?INDEX\\s+IF\\s+NOT\\s+EXISTS\\s+(${IDENT})(\\s+USING\\s+\\w+)?\\s+ON\\s+(${QUALIFIED})\\s*([\\s\\S]*)$`, 'i')))) {
+        const [, kind, name, using, table, rest] = m;
+        const text = `CREATE ${kind ? kind.trim().toUpperCase() + ' ' : ''}INDEX ${name}${using || ''} ON ${table} ${rest}`.trim();
+        return {
+            table: parseTable(table),
+            clauses: [{ text, guard: { object: 'index', name: unquoteIdent(name), runWhen: 'absent' } }],
+            build: clauses => clauses[0],
+        };
+    }
+    // DROP INDEX IF EXISTS name ON tbl
+    if ((m = body.match(new RegExp(`^DROP\\s+INDEX\\s+IF\\s+EXISTS\\s+(${IDENT})\\s+ON\\s+(${QUALIFIED})\\s*([\\s\\S]*)$`, 'i')))) {
+        const [, name, table, rest] = m;
+        return {
+            table: parseTable(table),
+            clauses: [{ text: `DROP INDEX ${name} ON ${table} ${rest}`.trim(), guard: { object: 'index', name: unquoteIdent(name), runWhen: 'present' } }],
+            build: clauses => clauses[0],
+        };
+    }
+    // ALTER [ONLINE|IGNORE] TABLE tbl clause[, clause …]
+    if ((m = body.match(new RegExp(`^(ALTER\\s+(?:(?:ONLINE|IGNORE)\\s+)*TABLE)\\s+(${QUALIFIED})\\s+([\\s\\S]+)$`, 'i')))) {
+        const [, head, table, list] = m;
+        const clauses = splitClauses(list).map(guardClause);
+        const stray = clauses.find(c => !c.guard && isMariaDbOnlyDdl(c.text));
+        if (stray) throw new Error(`planMysqlDdl: unsupported MariaDB-only clause for MySQL: ${stray.text}`);
+        return { table: parseTable(table), clauses, build: kept => `${head} ${table} ${kept.join(', ')}` };
+    }
+    throw new Error(`planMysqlDdl: unsupported MariaDB-only DDL for MySQL: ${body.slice(0, 200)}`);
+}
+
+/** Table options that are not changes on their own (`ALGORITHM=…`, `LOCK=…`). */
+const OPTION_ONLY_CLAUSE = /^(?:ALGORITHM|LOCK)\s*=?\s*\w+$/i;
+
+/** Errors MySQL raises when another process made (or removed) the object between our check and the ALTER. */
+const DDL_RACE_ERRNO = new Set([1060 /* dup column */, 1061 /* dup key name */, 1091 /* can't drop: doesn't exist */, 1054 /* unknown column */, 1826 /* dup FK name */, 3822 /* dup check constraint */]);
+
+/** The result a skipped statement returns: what MySQL answers for a DDL statement that changed nothing. */
+const NOOP_DDL_RESULT = Object.freeze({ fieldCount: 0, affectedRows: 0, insertId: 0, info: '', serverStatus: 2, warningStatus: 0, changedRows: 0 });
+
+async function objectExists(
+    raw: { query(sql: string, params?: any[]): Promise<any> },
+    table: { schema?: string; name: string },
+    guard: MysqlDdlGuard,
+): Promise<boolean> {
+    const schema = table.schema ? '?' : 'DATABASE()';
+    const scopeParams = table.schema ? [table.schema] : [];
+    let sql: string;
+    switch (guard.object) {
+        case 'column':
+            sql = `SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ${schema} AND LOWER(TABLE_NAME) = LOWER(?) AND LOWER(COLUMN_NAME) = LOWER(?)`;
+            break;
+        case 'index':
+            sql = `SELECT COUNT(*) AS n FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ${schema} AND LOWER(TABLE_NAME) = LOWER(?) AND LOWER(INDEX_NAME) = LOWER(?)`;
+            break;
+        case 'foreignKey':
+            sql = `SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ${schema} AND LOWER(TABLE_NAME) = LOWER(?) AND LOWER(CONSTRAINT_NAME) = LOWER(?) AND CONSTRAINT_TYPE = 'FOREIGN KEY'`;
+            break;
+        default:
+            sql = `SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ${schema} AND LOWER(TABLE_NAME) = LOWER(?) AND LOWER(CONSTRAINT_NAME) = LOWER(?)`;
+    }
+    const rows = await raw.query(sql, [...scopeParams, table.name, guard.name]);
+    return Number(rows?.[0]?.n ?? rows?.[0]?.N ?? 0) > 0;
+}
+
+/** Run a planned statement on MySQL: check each guarded clause, then one plain statement with what is still needed. */
+async function runMysqlDdlPlan(
+    raw: { query(sql: string, params?: any[]): Promise<any> },
+    plan: MysqlDdlPlan,
+    params?: any[],
+): Promise<any> {
+    for (let attempt = 0; ; attempt++) {
+        const kept: string[] = [];
+        let changes = false;
+        for (const c of plan.clauses) {
+            if (!c.guard) {
+                kept.push(c.text);
+                if (!OPTION_ONLY_CLAUSE.test(c.text)) changes = true;
+                continue;
+            }
+            const exists = await objectExists(raw, plan.table, c.guard);
+            if (exists === (c.guard.runWhen === 'present')) {
+                kept.push(c.text);
+                changes = true;
+            }
+        }
+        if (!changes) return { ...NOOP_DDL_RESULT };
+        try {
+            return await raw.query(plan.build(kept), params);
+        } catch (e: any) {
+            const errno = Number(e?.errno ?? e?.driverError?.errno);
+            if (attempt === 0 && DDL_RACE_ERRNO.has(errno)) continue; // someone else got there first: check again
+            throw e;
+        }
+    }
+}
+
 export interface DbAdapter {
     dialect: SqlDialect;
     query(sql: string, params?: any[], opts?: TranslateOptions): Promise<any>;
+    /** Which server this is: asked once per connection (MySQL and MariaDB both use the 'mysql' dialect). */
+    flavour?(): Promise<DbFlavour>;
 }
 
 /**
@@ -274,20 +524,28 @@ function harvestIdentifiers(sql: string): void {
     }
 }
 
+/**
+ * The plugins' `INT AUTO_INCREMENT` ids become BIGSERIAL on Postgres, and pg returns int8 as a
+ * string where MySQL / MariaDB return the INT as a number: an `id` (and an emulated `insertId`)
+ * that fits a JS number comes back as one, so `row.id === 5` holds on every engine.
+ */
+const INT8_ID = /^(?:0|[1-9]\d{0,15})$/;
+function numericId(v: unknown): unknown {
+    return typeof v === 'string' && INT8_ID.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : v;
+}
+
 function restoreRowKeys(rows: any): any {
     if (!Array.isArray(rows)) return rows;
     return rows.map(row => {
-        if (!row || typeof row !== 'object') return row;
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
         let changed = false;
         const out: any = {};
         for (const k of Object.keys(row)) {
             const camel = IDENTIFIER_MAP.get(k);
-            if (camel && camel !== k && !(camel in row)) {
-                out[camel] = row[k];
-                changed = true;
-            } else {
-                out[k] = row[k];
-            }
+            const key = camel && camel !== k && !(camel in row) ? camel : k;
+            const value = key === 'id' ? numericId(row[k]) : row[k];
+            if (key !== k || value !== row[k]) changed = true;
+            out[key] = value;
         }
         return changed ? out : row;
     });
@@ -314,15 +572,49 @@ export function adapterFor(rawConnection: {
     return a;
 }
 
+/** TypeORM drivers that speak SQLite (the e2e harness uses sql.js): no server to ask. */
+const SQLITE_FAMILY = /^(sqljs|sqlite|better-sqlite3|capacitor|cordova|expo|nativescript|react-native)$/;
+
+/** Cheap pre-filter before the full MariaDB-only DDL test (most statements are DML without EXISTS). */
+const MAYBE_GUARDED_DDL = /\bEXISTS\b/i;
+
 export function createDbAdapter(rawConnection: {
     options?: { type?: string };
     query(sql: string, params?: any[]): Promise<any>;
 }): DbAdapter {
     const dialect = dialectOf(rawConnection);
+    let flavourAnswer: Promise<DbFlavour> | null = null;
+    const flavour = (): Promise<DbFlavour> => {
+        if (dialect === 'postgres') return Promise.resolve('postgres');
+        if (SQLITE_FAMILY.test(String(rawConnection?.options?.type || '').toLowerCase())) return Promise.resolve('other');
+        if (!flavourAnswer) {
+            const asking: Promise<DbFlavour> = Promise.resolve()
+                .then(() => rawConnection.query('SELECT VERSION() AS v'))
+                .then((rows: any) => {
+                    const row = Array.isArray(rows) ? rows[0] : null;
+                    const version = String(row?.v ?? (row ? Object.values(row)[0] : '') ?? '');
+                    return /mariadb/i.test(version) ? 'mariadb' as const : 'mysql' as const;
+                })
+                .catch(() => {
+                    flavourAnswer = null; // ask again next time; this statement passes through unchanged
+                    return 'other' as const;
+                });
+            flavourAnswer = asking;
+        }
+        return flavourAnswer;
+    };
     return {
         dialect,
+        flavour,
         async query(sql: string, params?: any[], opts?: TranslateOptions): Promise<any> {
             if (dialect !== 'postgres') {
+                // MySQL 8 rejects MariaDB's IF [NOT] EXISTS forms of ALTER TABLE / CREATE INDEX / DROP INDEX:
+                // on MySQL they become information_schema checks plus the plain statement. MariaDB (and
+                // everything else) gets the statement byte-identical, as before.
+                if (MAYBE_GUARDED_DDL.test(sql) && isMariaDbOnlyDdl(sql) && (await flavour()) === 'mysql') {
+                    const plan = planMysqlDdl(sql);
+                    if (plan) return runMysqlDdlPlan(rawConnection, plan, params);
+                }
                 return rawConnection.query(sql, params);
             }
             harvestIdentifiers(sql);
@@ -346,7 +638,7 @@ export function createDbAdapter(rawConnection: {
                 const pair = Array.isArray(res) && res.length === 2 && Array.isArray(res[0]) && typeof res[1] === 'number';
                 const rows = pair ? res[0] : res;
                 return {
-                    insertId: rows?.[0]?.id,
+                    insertId: numericId(rows?.[0]?.id),
                     affectedRows: pair ? res[1] : (Array.isArray(rows) ? rows.length : 0),
                 };
             }
