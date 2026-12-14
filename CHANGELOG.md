@@ -4,6 +4,15 @@ All notable changes to `@huloglobal/vendure-licence-sdk` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and
 this project adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.1] — 2026-12-14
+
+### Fixed
+- **MySQL 8.** `adapterFor(…).query()` now tells MySQL from MariaDB (it asks the server's `VERSION()` once per connection) and, on MySQL only, rewrites the MariaDB-only DDL the plugins run at start-up: `ADD [COLUMN] IF NOT EXISTS`, `ADD [UNIQUE] INDEX|KEY IF NOT EXISTS`, `DROP … IF EXISTS`, `MODIFY|CHANGE [COLUMN] IF EXISTS` (several clauses in one `ALTER TABLE` included) and `CREATE [UNIQUE] INDEX IF NOT EXISTS`. Each `IF [NOT] EXISTS` becomes an `information_schema` check followed by the plain statement for whatever is still needed. MySQL 8 rejects those forms with a syntax error, so plugins could not add their columns and indexes there. When another server adds the same column or index at the same moment, the check is repeated and the statement retried once. MariaDB and PostgreSQL get exactly the SQL they got before (MariaDB, plus that one `SELECT VERSION()`, asked the first time such a statement runs).
+- **PostgreSQL ids.** An `id` read from a plugin table (a `BIGSERIAL`, which the `pg` driver returns as a string) and the `insertId` of `{ needInsertId: true }` come back as numbers when they fit in one, as they do on MySQL and MariaDB.
+
+### Added
+- `isMariaDbOnlyDdl(sql)` and `planMysqlDdl(sql)`, with the types `DbFlavour`, `MysqlDdlPlan` and `MysqlDdlGuard`.
+
 ## [0.16.0] — 2026-12-04
 
 ### Added
