@@ -22,3 +22,7 @@ updates:
       # (TS5108); the move to 7 is done by hand across the plugins.
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
+      # Vendure is pinned exactly and moved by hand, in step across the ten
+      # plugins, the monorepo's @vendure/testing and the shop: a bump here alone
+      # would leave the monorepo with two copies of @vendure/core.
+      - dependency-name: '@vendure/*'
