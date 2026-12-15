@@ -34,7 +34,7 @@
   },
   "devDependencies": {
     "@nestjs/common": "^12.5.0",
-    "@vendure/core": "3.8.2",
+    "@vendure/core": "3.8.3",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2"
   },
